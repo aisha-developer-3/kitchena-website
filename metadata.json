@@ -1,0 +1,6 @@
+{
+  "name": "Kitchena",
+  "description": "Premium kitchenware e-commerce storefront, culinary recipes, and editorial kitchen living journal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
