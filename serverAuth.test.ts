@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   DEFAULT_ADMIN_EMAIL,
   hashCustomerPassword,
+  hashSessionToken,
   isAuthorizedAdminEmail,
   isTrustedMutationOrigin,
   parseCookieHeader,
@@ -12,6 +13,7 @@ import {
   verifyAdminToken,
   verifyCustomerPassword,
   verifyOrderAccessToken,
+  verifyPersistedAdminSession,
 } from './serverAuth.ts';
 
 test('verifyAdminCredentials allows only authorized admin email and password', () => {
@@ -79,4 +81,28 @@ test('isAuthorizedAdminEmail, customer password hashing, cookie parsing, and CSR
   assert.equal(isTrustedMutationOrigin({origin: 'https://example.com', host: 'example.com'}), true);
   assert.equal(isTrustedMutationOrigin({origin: 'https://evil.com', host: 'example.com'}), false);
   assert.equal(isTrustedMutationOrigin({xRequestedWith: 'KitchenaAdmin'}), true);
+});
+
+test('verifyPersistedAdminSession validates hashed sessions across restarts and enforces expiry/email', () => {
+  const token = signAdminToken(DEFAULT_ADMIN_EMAIL, 'old-instance-secret', 60_000);
+  const hash = hashSessionToken(token);
+  assert.notEqual(hash, token);
+
+  const sessions = [{tokenHash: hash, email: DEFAULT_ADMIN_EMAIL, exp: Date.now() + 60_000}];
+  const valid = verifyPersistedAdminSession(token, sessions, DEFAULT_ADMIN_EMAIL);
+  assert.equal(valid.valid, true);
+  assert.equal(valid.email, DEFAULT_ADMIN_EMAIL);
+
+  const wrongEmail = verifyPersistedAdminSession(token, sessions, 'other@gmail.com');
+  assert.equal(wrongEmail.valid, false);
+
+  const wrongToken = verifyPersistedAdminSession(`${token}-tampered`, sessions, DEFAULT_ADMIN_EMAIL);
+  assert.equal(wrongToken.valid, false);
+
+  const expired = verifyPersistedAdminSession(
+    token,
+    [{tokenHash: hash, email: DEFAULT_ADMIN_EMAIL, exp: Date.now() - 1000}],
+    DEFAULT_ADMIN_EMAIL
+  );
+  assert.equal(expired.valid, false);
 });

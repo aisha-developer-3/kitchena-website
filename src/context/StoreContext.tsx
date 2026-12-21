@@ -236,6 +236,16 @@ function readLocalJson<T>(key: string, fallback: T): T {
   }
 }
 
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    if (!text) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
 export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children}) => {
   const [authReady, setAuthReady] = useState(false);
   const [adminChecking, setAdminChecking] = useState(true);
@@ -358,25 +368,29 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
       try {
         const res = await fetch('/api/admin/session', {
           credentials: 'include',
+          headers: {'X-Requested-With': 'KitchenaAdmin'},
         });
         if (res.ok && active) {
-          const data = (await res.json()) as {
+          const data = await parseJsonSafe<{
             valid?: boolean;
             email?: string;
             token?: string;
             profile?: AdminProfile;
-          };
-          if (data.valid && data.email && data.token) {
+          }>(res);
+          if (data?.valid && data.email && data.token) {
             setAdminToken(data.token);
             setAdminEmail(data.email);
             if (data.profile) setAdminProfile(data.profile);
             const bootRes = await fetch('/api/admin/bootstrap', {
               credentials: 'include',
-              headers: {Authorization: `Bearer ${data.token}`},
+              headers: {
+                Authorization: `Bearer ${data.token}`,
+                'X-Requested-With': 'KitchenaAdmin',
+              },
             });
             if (bootRes.ok && active) {
-              const snap = (await bootRes.json()) as AdminStoreSnapshot;
-              applyAdminSnapshot(snap);
+              const snap = await parseJsonSafe<AdminStoreSnapshot>(bootRes);
+              if (snap) applyAdminSnapshot(snap);
             }
           }
         }
@@ -460,12 +474,15 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
       try {
         const res = await fetch('/api/admin/stream', {
           credentials: 'include',
-          headers: {Authorization: `Bearer ${adminToken}`},
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'X-Requested-With': 'KitchenaAdmin',
+          },
           signal: activeController.signal,
         });
 
         if (res.status === 401) {
-          if (!cancelled) {
+          if (!cancelled && !activeController.signal.aborted) {
             setAdminToken(null);
             setAdminEmail(null);
             setRealtimeConnected(false);
@@ -689,14 +706,18 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
         rememberMe: Boolean(options?.rememberMe),
       }),
     });
-    const data = (await res.json()) as {
+    const data = await parseJsonSafe<{
       role?: 'admin' | 'customer';
       token?: string;
       email?: string;
       profile?: AdminProfile;
       customer?: CustomerUser;
       error?: string;
-    };
+    }>(res);
+
+    if (!data) {
+      throw new Error('Unable to reach the authentication server. Please refresh and try again.');
+    }
 
     if (!res.ok) {
       throw new Error(data.error || 'Invalid email or password.');
@@ -713,13 +734,20 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
       setAdminToken(data.token);
       setAdminEmail(data.email);
       if (data.profile) setAdminProfile(data.profile);
-      const bootRes = await fetch('/api/admin/bootstrap', {
-        credentials: 'include',
-        headers: {Authorization: `Bearer ${data.token}`},
-      });
-      if (bootRes.ok) {
-        const snap = (await bootRes.json()) as AdminStoreSnapshot;
-        applyAdminSnapshot(snap);
+      try {
+        const bootRes = await fetch('/api/admin/bootstrap', {
+          credentials: 'include',
+          headers: {
+            Authorization: `Bearer ${data.token}`,
+            'X-Requested-With': 'KitchenaAdmin',
+          },
+        });
+        if (bootRes.ok) {
+          const snap = await parseJsonSafe<AdminStoreSnapshot>(bootRes);
+          if (snap) applyAdminSnapshot(snap);
+        }
+      } catch {
+        // Real-time stream will hydrate immediately after redirect
       }
       pushToast('success', 'Signed in to Kitchena Admin Portal.');
       return {role: 'admin'};
@@ -812,8 +840,8 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
         body: JSON.stringify({email: activeCustomer.email, newPassword}),
       });
       if (!res.ok) {
-        const data = (await res.json()) as {error?: string};
-        throw new Error(data.error || 'Could not update password.');
+        const data = await parseJsonSafe<{error?: string}>(res);
+        throw new Error(data?.error || 'Could not update password.');
       }
     }
     pushToast('success', 'Password updated.');
@@ -873,12 +901,15 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
       headers: {'Content-Type': 'application/json', 'X-Requested-With': 'KitchenaAdmin'},
       body: JSON.stringify({email: email.trim(), password, rememberMe}),
     });
-    const data = (await res.json()) as {
+    const data = await parseJsonSafe<{
       token?: string;
       email?: string;
       profile?: AdminProfile;
       error?: string;
-    };
+    }>(res);
+    if (!data) {
+      throw new Error('Unable to reach the authentication server. Please refresh and try again.');
+    }
     if (!res.ok || !data.token || !data.email) {
       throw new Error(data.error || 'Invalid administrator email or password.');
     }
@@ -893,14 +924,21 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
     setAdminEmail(data.email);
     if (data.profile) setAdminProfile(data.profile);
 
-    // Immediately hydrate full real-time admin snapshot
-    const bootRes = await fetch('/api/admin/bootstrap', {
-      credentials: 'include',
-      headers: {Authorization: `Bearer ${data.token}`},
-    });
-    if (bootRes.ok) {
-      const snap = (await bootRes.json()) as AdminStoreSnapshot;
-      applyAdminSnapshot(snap);
+    // Immediately hydrate full real-time admin snapshot without failing a verified login on transient blip
+    try {
+      const bootRes = await fetch('/api/admin/bootstrap', {
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${data.token}`,
+          'X-Requested-With': 'KitchenaAdmin',
+        },
+      });
+      if (bootRes.ok) {
+        const snap = await parseJsonSafe<AdminStoreSnapshot>(bootRes);
+        if (snap) applyAdminSnapshot(snap);
+      }
+    } catch {
+      // Real-time stream will hydrate immediately after redirect
     }
     pushToast('success', 'Signed in to Kitchena Administrator Portal.');
   };
@@ -908,14 +946,15 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
   const requestAdminPasswordReset = async (email: string): Promise<string> => {
     const res = await fetch('/api/admin/forgot-password', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      credentials: 'include',
+      headers: {'Content-Type': 'application/json', 'X-Requested-With': 'KitchenaAdmin'},
       body: JSON.stringify({email: email.trim()}),
     });
-    const data = (await res.json()) as {message?: string; error?: string};
+    const data = await parseJsonSafe<{message?: string; error?: string}>(res);
     if (!res.ok) {
-      throw new Error(data.error || 'Unable to process recovery request.');
+      throw new Error(data?.error || 'Unable to process recovery request.');
     }
-    return data.message || 'Recovery guidance recorded.';
+    return data?.message || 'Recovery guidance recorded.';
   };
 
   const adminLogout = async () => {
@@ -970,9 +1009,12 @@ export const StoreProvider: React.FC<{children: React.ReactNode}> = ({children})
         setAdminProfile(null);
         throw new Error('Admin session expired. Please sign in again.');
       }
-      const data = (await res.json()) as T & {error?: string};
+      const data = await parseJsonSafe<T & {error?: string}>(res);
       if (!res.ok) {
-        throw new Error(data.error || 'Admin request failed.');
+        throw new Error(data?.error || 'Admin request failed.');
+      }
+      if (data === null) {
+        throw new Error('Unexpected response from server. Please refresh and try again.');
       }
       return data;
     },

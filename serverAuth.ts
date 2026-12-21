@@ -187,6 +187,37 @@ export function verifyAdminToken(
   }
 }
 
+export interface PersistedAdminSession {
+  tokenHash: string;
+  email: string;
+  exp: number;
+}
+
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+export function verifyPersistedAdminSession(
+  token: string,
+  sessions: PersistedAdminSession[] | undefined,
+  expectedEmail: string
+): {valid: boolean; email?: string; exp?: number} {
+  if (!token || !Array.isArray(sessions) || sessions.length === 0) {
+    return {valid: false};
+  }
+  const candidateHash = hashSessionToken(token);
+  const now = Date.now();
+  const normalizedExpected = expectedEmail.trim().toLowerCase();
+  for (const session of sessions) {
+    if (!session || typeof session.tokenHash !== 'string' || typeof session.email !== 'string') continue;
+    if (typeof session.exp !== 'number' || session.exp <= now) continue;
+    if (!timingSafeEqualString(session.tokenHash, candidateHash)) continue;
+    if (!timingSafeEqualString(session.email.trim().toLowerCase(), normalizedExpected)) continue;
+    return {valid: true, email: normalizedExpected, exp: session.exp};
+  }
+  return {valid: false};
+}
+
 export function signOrderAccessToken(orderId: string, secret: string): string {
   return crypto.createHmac('sha256', secret).update(`order:${orderId}`).digest('base64url');
 }

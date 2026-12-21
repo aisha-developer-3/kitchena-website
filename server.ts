@@ -4,10 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
-import {createServer as createViteServer} from 'vite';
 import {
+  type PersistedAdminSession,
   getAuthorizedAdminEmail,
   hashCustomerPassword,
+  hashSessionToken,
   isAuthorizedAdminEmail,
   isTrustedMutationOrigin,
   parseCookieHeader,
@@ -17,6 +18,7 @@ import {
   verifyAdminToken,
   verifyCustomerPassword,
   verifyOrderAccessToken,
+  verifyPersistedAdminSession,
 } from './serverAuth.ts';
 import {
   INITIAL_SITE_SETTINGS,
@@ -61,6 +63,7 @@ interface StoreState {
   projects: AdminProject[];
   adminProfile: AdminProfile;
   adminPasswordRecord?: {salt: string; hashHex: string} | null;
+  adminSessions?: PersistedAdminSession[];
   siteSettings: SiteSettings;
   updatedAt: string;
 }
@@ -138,6 +141,7 @@ function createInitialStoreState(): StoreState {
     projects: structuredClone(INITIAL_PROJECTS),
     adminProfile: createDefaultAdminProfile(),
     adminPasswordRecord: null,
+    adminSessions: [],
     siteSettings: structuredClone(INITIAL_SITE_SETTINGS),
     updatedAt: new Date().toISOString(),
   };
@@ -149,6 +153,7 @@ function loadStoreState(): StoreState {
       const raw = fs.readFileSync(STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoreState>;
       const fallback = createInitialStoreState();
+      const now = Date.now();
       return {
         products: Array.isArray(parsed.products) ? parsed.products : fallback.products,
         categories: Array.isArray(parsed.categories) ? parsed.categories : fallback.categories,
@@ -169,6 +174,9 @@ function loadStoreState(): StoreState {
           ? {...fallback.adminProfile, ...parsed.adminProfile, email: getAuthorizedAdminEmail(process.env)}
           : fallback.adminProfile,
         adminPasswordRecord: parsed.adminPasswordRecord || null,
+        adminSessions: Array.isArray(parsed.adminSessions)
+          ? parsed.adminSessions.filter((s) => s && typeof s.tokenHash === 'string' && typeof s.exp === 'number' && s.exp > now)
+          : [],
         siteSettings: parsed.siteSettings ? {...fallback.siteSettings, ...parsed.siteSettings} : fallback.siteSettings,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       };
@@ -322,6 +330,38 @@ function clearAdminSessionCookie(req: Request, res: Response): void {
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
+function registerAdminSession(token: string, email: string, exp: number): void {
+  const now = Date.now();
+  const nextEntry: PersistedAdminSession = {
+    tokenHash: hashSessionToken(token),
+    email: email.trim().toLowerCase(),
+    exp,
+  };
+  const active = (store.adminSessions || []).filter((s) => s.exp > now && s.tokenHash !== nextEntry.tokenHash);
+  store.adminSessions = [nextEntry, ...active].slice(0, 20);
+}
+
+function revokeAdminSession(token: string): void {
+  if (!token) return;
+  const targetHash = hashSessionToken(token);
+  const now = Date.now();
+  store.adminSessions = (store.adminSessions || []).filter((s) => s.exp > now && s.tokenHash !== targetHash);
+}
+
+function verifyActiveAdminToken(token: string): {valid: boolean; email?: string} {
+  const expectedEmail = getAuthorizedAdminEmail(process.env);
+  if (!token) return {valid: false};
+  const hmacCheck = verifyAdminToken(token, SESSION_SECRET, expectedEmail);
+  if (hmacCheck.valid && hmacCheck.payload) {
+    return {valid: true, email: hmacCheck.payload.email};
+  }
+  const persistedCheck = verifyPersistedAdminSession(token, store.adminSessions, expectedEmail);
+  if (persistedCheck.valid && persistedCheck.email) {
+    return {valid: true, email: persistedCheck.email};
+  }
+  return {valid: false};
+}
+
 function requireAdminBearer(req: Request, res: Response, next: NextFunction): void {
   const bearer = extractBearerToken(req);
   const cookies = parseCookieHeader(req.headers.cookie);
@@ -344,13 +384,12 @@ function requireAdminBearer(req: Request, res: Response, next: NextFunction): vo
     }
   }
 
-  const expectedEmail = getAuthorizedAdminEmail(process.env);
-  const check = verifyAdminToken(token, SESSION_SECRET, expectedEmail);
-  if (!check.valid || !check.payload) {
+  const check = verifyActiveAdminToken(token);
+  if (!check.valid || !check.email) {
     res.status(401).json({error: 'Administrator authentication required.'});
     return;
   }
-  res.locals.adminEmail = check.payload.email;
+  res.locals.adminEmail = check.email;
   res.locals.adminToken = token;
   next();
 }
@@ -359,6 +398,13 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({limit: '2mb'}));
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'status' in err && (err as {status?: number}).status === 400) {
+      res.status(400).json({error: 'Invalid JSON request body.'});
+      return;
+    }
+    next(err);
+  });
 
   // Keep SSE proxies alive
   setInterval(() => {
@@ -734,6 +780,7 @@ async function startServer() {
       const rememberMe = Boolean(req.body?.rememberMe);
       const ttlMs = rememberMe ? 1000 * 60 * 60 * 24 * 7 : 1000 * 60 * 60 * 12;
       const token = signAdminToken(adminCheck.email, SESSION_SECRET, ttlMs);
+      registerAdminSession(token, adminCheck.email, Date.now() + ttlMs);
       setAdminSessionCookie(req, res, token, rememberMe);
       store.adminProfile = {...store.adminProfile, email: adminCheck.email, lastLoginAt: new Date().toISOString()};
       appendActivityLog(adminCheck.email, 'Admin Signed In', 'Authenticated real-time admin session started');
@@ -849,6 +896,7 @@ async function startServer() {
 
     const ttlMs = rememberMe ? 1000 * 60 * 60 * 24 * 7 : 1000 * 60 * 60 * 12;
     const token = signAdminToken(result.email, SESSION_SECRET, ttlMs);
+    registerAdminSession(token, result.email, Date.now() + ttlMs);
     setAdminSessionCookie(req, res, token, rememberMe);
     store.adminProfile = {...store.adminProfile, email: result.email, lastLoginAt: new Date().toISOString()};
     appendActivityLog(result.email, 'Admin Signed In', 'Authenticated real-time admin session started');
@@ -883,14 +931,14 @@ async function startServer() {
     const bearer = extractBearerToken(req);
     const cookies = parseCookieHeader(req.headers.cookie);
     const token = bearer || cookies[ADMIN_COOKIE_NAME] || '';
-    const check = verifyAdminToken(token, SESSION_SECRET, getAuthorizedAdminEmail(process.env));
-    if (!check.valid || !check.payload) {
+    const check = verifyActiveAdminToken(token);
+    if (!check.valid || !check.email) {
       res.json({valid: false});
       return;
     }
     res.json({
       valid: true,
-      email: check.payload.email,
+      email: check.email,
       token,
       profile: store.adminProfile,
     });
@@ -900,10 +948,11 @@ async function startServer() {
     const bearer = extractBearerToken(req);
     const cookies = parseCookieHeader(req.headers.cookie);
     const token = bearer || cookies[ADMIN_COOKIE_NAME] || '';
-    const check = verifyAdminToken(token, SESSION_SECRET, getAuthorizedAdminEmail(process.env));
+    const check = verifyActiveAdminToken(token);
+    revokeAdminSession(token);
     clearAdminSessionCookie(req, res);
-    if (check.valid && check.payload) {
-      appendActivityLog(check.payload.email, 'Admin Signed Out', 'Ended admin session');
+    if (check.valid && check.email) {
+      appendActivityLog(check.email, 'Admin Signed Out', 'Ended admin session');
       commitAndBroadcast({});
     }
     res.json({ok: true});
@@ -1401,6 +1450,9 @@ async function startServer() {
       return;
     }
     store.adminPasswordRecord = hashCustomerPassword(newPassword);
+    const currentToken = String(res.locals.adminToken || '');
+    const currentHash = currentToken ? hashSessionToken(currentToken) : '';
+    store.adminSessions = (store.adminSessions || []).filter((s) => s.tokenHash === currentHash);
     appendActivityLog(String(res.locals.adminEmail), 'Updated Admin Password', 'Administrator password rotated');
     commitAndBroadcast({});
     res.json({ok: true});
@@ -1412,7 +1464,15 @@ async function startServer() {
     res.status(404).json({error: 'API route not found.'});
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const hasDistBuild = fs.existsSync(path.join(distDir, 'index.html'));
+  const runningUnderTsx = process.execArgv.some((arg) => arg.includes('tsx'));
+  const isProduction =
+    process.env.NODE_ENV === 'production' ||
+    (hasDistBuild && !runningUnderTsx && process.env.NODE_ENV !== 'development');
+
+  if (!isProduction) {
+    const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       plugins: [
         {
@@ -1438,7 +1498,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
